@@ -18,6 +18,7 @@ import openpi.models.pi0_config as pi0_config
 import openpi.models.pi0_fast as pi0_fast
 import openpi.models.tokenizer as _tokenizer
 import openpi.policies.aloha_policy as aloha_policy
+import openpi.policies.crisp_policy as crisp_policy
 import openpi.policies.droid_policy as droid_policy
 import openpi.policies.libero_policy as libero_policy
 import openpi.shared.download as _download
@@ -459,6 +460,66 @@ class LeRobotDROIDDataConfig(DataConfigFactory):
             repack_transforms=repack_transform,
             data_transforms=data_transforms,
             model_transforms=model_transforms,
+        )
+
+
+@dataclasses.dataclass(frozen=True)
+class LeRobotCRISPDataConfig(DataConfigFactory):
+    """
+    Configures the CRISP LeRobot dataset pipeline.
+
+    CRISP stores Cartesian pose, gripper, and joints as separate fields. The policy
+    transform concatenates them into a 14D proprioceptive state and keeps target
+    pose fields out of the model input.
+    """
+
+    extra_delta_transform: bool = False
+    default_prompt: str | None = None
+
+    @override
+    def create(self, assets_dirs: pathlib.Path, model_config: _model.BaseModelConfig) -> DataConfig:
+        repack_transform = _transforms.Group(
+            inputs=[
+                _transforms.RepackTransform(
+                    {
+                        "observation.images.environment": "observation.images.environment",
+                        "observation.images.wrist": "observation.images.wrist",
+                        "observation.state.cartesian": "observation.state.cartesian",
+                        "observation.state.gripper": "observation.state.gripper",
+                        "observation.state.joints": "observation.state.joints",
+                        "actions": "action",
+                    }
+                )
+            ]
+        )
+
+        data_transforms = _transforms.Group(
+            inputs=[crisp_policy.CRISPInputs(model_type=model_config.model_type)],
+            outputs=[crisp_policy.CRISPOutputs()],
+        )
+
+        # CRISP Cartesian actions are already deltas; keep this disabled unless the
+        # dataset changes to absolute Cartesian targets.
+        if self.extra_delta_transform:
+            delta_action_mask = _transforms.make_bool_mask(6, -1)
+            data_transforms = data_transforms.push(
+                inputs=[_transforms.DeltaActions(delta_action_mask)],
+                outputs=[_transforms.AbsoluteActions(delta_action_mask)],
+            )
+
+        model_transforms = ModelTransformFactory(default_prompt=self.default_prompt)(model_config)
+
+        return dataclasses.replace(
+            self.create_base_config(assets_dirs, model_config),
+            repack_transforms=repack_transform,
+            data_transforms=data_transforms,
+            model_transforms=model_transforms,
+            action_sequence_keys=("action",),
+            # CRISP contains very small Cartesian delta actions, and one action
+            # dimension can be nearly constant across the 1%-99% quantiles. The
+            # pi0.5 default quantile normalization would divide by that tiny
+            # range and can inflate the training loss by orders of magnitude.
+            use_quantile_norm=False,
         )
 
 
@@ -958,6 +1019,40 @@ _CONFIGS = [
         ),
         weight_loader=weight_loaders.CheckpointWeightLoader("gs://openpi-assets/checkpoints/pi0_base/params"),
         num_train_steps=20_000,
+    ),
+    #
+    # CRISP configs.
+    #
+    TrainConfig(
+        name="pi05_crisp_low_mem_finetune",
+        # Here is an example of loading a pi0.5 model for LoRA finetuning.
+        model=pi0_config.Pi0Config(
+            pi05=True,
+            action_horizon=10,
+            discrete_state_input=False,
+            paligemma_variant="gemma_2b_lora",
+            action_expert_variant="gemma_300m_lora",
+        ),
+        data=LeRobotCRISPDataConfig(
+            repo_id="panda_pick_square_place_plate_50",
+            default_prompt="pick square and place to plate",
+            base_config=DataConfig(prompt_from_task=False),
+            extra_delta_transform=False,
+        ),
+        weight_loader=weight_loaders.CheckpointWeightLoader("gs://openpi-assets/checkpoints/pi05_base/params"),
+        num_train_steps=30_000,
+        # Again, make sure to match the model config above when extracting the freeze filter
+        # that specifies which parameters should be frozen during LoRA finetuning.
+        freeze_filter=pi0_config.Pi0Config(
+            pi05=True,
+            action_horizon=10,
+            discrete_state_input=False,
+            paligemma_variant="gemma_2b_lora",
+            action_expert_variant="gemma_300m_lora",
+        ).get_freeze_filter(),
+        # Turn off EMA for LoRA finetuning.
+        ema_decay=None,
+        batch_size=32,
     ),
     #
     # Debugging configs.
