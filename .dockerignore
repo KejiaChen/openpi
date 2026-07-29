@@ -1,3 +1,14 @@
 .venv
 checkpoints
 data
+.git
+.agents
+.codex
+.hf_cache
+.openpi_cache
+.pytest_cache
+.vscode
+__pycache__
+*.pyc
+*.tar
+*.tar.gz
