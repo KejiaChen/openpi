@@ -4,7 +4,9 @@ import abc
 from collections.abc import Sequence
 import dataclasses
 import difflib
+import json
 import logging
+import os
 import pathlib
 from typing import Any, Literal, Protocol, TypeAlias
 
@@ -21,6 +23,7 @@ import openpi.policies.aloha_policy as aloha_policy
 import openpi.policies.crisp_policy as crisp_policy
 import openpi.policies.droid_policy as droid_policy
 import openpi.policies.libero_policy as libero_policy
+import openpi.policies.specialist_policy as specialist_policy
 import openpi.shared.download as _download
 import openpi.shared.normalize as _normalize
 import openpi.training.droid_rlds_dataset as droid_rlds_dataset
@@ -97,6 +100,11 @@ class DataConfig:
     action_space: droid_rlds_dataset.DroidActionSpace | None = None
     # List of datasets to sample from: name, version, weight, and optionally filter_dict_path
     datasets: Sequence[droid_rlds_dataset.RLDSDataset] = ()
+
+    # Local Specialist export with precomputed state histories and action chunks.
+    specialist_snapshot: tuple[str, str] | None = None
+    specialist_data_dir: pathlib.Path | None = None
+    specialist_representation: str = "ee_relative"
 
 
 class GroupFactory(Protocol):
@@ -524,6 +532,39 @@ class LeRobotCRISPDataConfig(DataConfigFactory):
 
 
 @dataclasses.dataclass(frozen=True)
+class SpecialistDataConfig(DataConfigFactory):
+    representation: Literal["ee_relative", "joint_absolute", "workbench"] = "ee_relative"
+    data_dir: pathlib.Path = tyro.MISSING
+
+    @override
+    def create(self, assets_dirs: pathlib.Path, model_config: _model.BaseModelConfig) -> DataConfig:
+        width = 8 if self.representation == "joint_absolute" else 10
+        kwargs = {}
+        snapshot = None
+        if self.representation == "workbench":
+            from openpi.training import specialist_assets
+            info = json.loads((self.data_dir / "meta/info.json").read_text())
+            snapshot = specialist_assets.snapshot(self.data_dir, info)
+            width = info["features"]["action"]["shape"][0]
+            kwargs = dict(state_width=info["features"].get("observation.state", {}).get("shape", [0])[0],
+                          history_steps=info.get("history_steps", 2),
+                          image_shape=tuple(info["features"]["observation.images.wrist"]["shape"]),
+                          prompt=info["prompt"])
+        return dataclasses.replace(
+            self.create_base_config(assets_dirs, model_config),
+            specialist_snapshot=snapshot,
+            specialist_data_dir=self.data_dir,
+            specialist_representation=self.representation,
+            data_transforms=_transforms.Group(
+                inputs=[specialist_policy.SpecialistInputs(model_config.action_horizon, width, **kwargs)],
+                outputs=[specialist_policy.SpecialistOutputs(model_config.action_horizon, width)],
+            ),
+            model_transforms=ModelTransformFactory()(model_config),
+            action_sequence_keys=(),  # Each exported row already contains the whole action chunk.
+        )
+
+
+@dataclasses.dataclass(frozen=True)
 class TrainConfig:
     # Name of the config. Must be unique. Will be used to reference this config.
     name: tyro.conf.Suppress[str]
@@ -616,6 +657,35 @@ class TrainConfig:
         if self.resume and self.overwrite:
             raise ValueError("Cannot resume and overwrite at the same time.")
 
+
+_SPECIALIST_LORA_MODEL = pi0_config.Pi0Config(
+    pi05=True,
+    discrete_state_input=True,
+    action_dim=32,
+    action_horizon=16,
+    paligemma_variant="gemma_2b_lora",
+    action_expert_variant="gemma_300m_lora",
+)
+
+_SPECIALIST_TRAIN_CONFIG = TrainConfig(
+    name="pi05_specialist_ee_relative_lora",
+    model=_SPECIALIST_LORA_MODEL,
+    data=SpecialistDataConfig(
+        repo_id="pick_and_drop_261204_ee_relative",
+        data_dir=pathlib.Path("../specialist/datasets/pick_and_drop_261204/single/alignment/deco_x3_audio")
+        / "run_20261204_190144_1x75aigo/ee_relative",
+    ),
+    weight_loader=weight_loaders.CheckpointWeightLoader("gs://openpi-assets/checkpoints/pi05_base/params"),
+    freeze_filter=_SPECIALIST_LORA_MODEL.get_freeze_filter(),
+    ema_decay=None,
+    batch_size=1,
+    num_train_steps=10_000,
+    lr_schedule=_optimizer.CosineDecaySchedule(
+        warmup_steps=500, peak_lr=2.5e-5, decay_steps=10_000, decay_lr=2.5e-6
+    ),
+    checkpoint_base_dir=str(pathlib.Path(os.environ.get("OPENPI_WORK", ".")) / "checkpoints"),
+    wandb_enabled=False,
+)
 
 # Use `get_config` if you need to get a config by name in your code.
 _CONFIGS = [
@@ -1055,6 +1125,33 @@ _CONFIGS = [
         batch_size=32,
     ),
     #
+    # Specialist fingertip-relative pick-and-drop windows.
+    #
+    _SPECIALIST_TRAIN_CONFIG,
+    dataclasses.replace(
+        _SPECIALIST_TRAIN_CONFIG,
+        name="pi05_specialist_ee_relative_h50_lora",
+        # Match the 16-step frozen-language run, including its training-time variant override and freeze filter.
+        model=dataclasses.replace(_SPECIALIST_LORA_MODEL, action_horizon=50, paligemma_variant="gemma_2b"),
+        data=SpecialistDataConfig(
+            repo_id="pick_and_drop_261204_ee_relative_h50",
+            data_dir=pathlib.Path("../specialist/datasets/pick_and_drop_261204/single/alignment/deco_x3_audio")
+            / "run_20261204_190144_1x75aigo_h50/ee_relative",
+        ),
+    ),
+    dataclasses.replace(
+        _SPECIALIST_TRAIN_CONFIG,
+        name="pi05_specialist_joint_absolute_h50_lora",
+        # Match the 16-step frozen-language run, including its training-time variant override and freeze filter.
+        model=dataclasses.replace(_SPECIALIST_LORA_MODEL, action_horizon=50, paligemma_variant="gemma_2b"),
+        data=SpecialistDataConfig(
+            representation="joint_absolute",
+            repo_id="pick_and_drop_261204_joint_absolute_h50",
+            data_dir=pathlib.Path("../specialist/datasets/pick_and_drop_261204/single/alignment/deco_x3_audio")
+            / "run_20261204_190144_1x75aigo_h50/joint_absolute",
+        ),
+    ),
+    #
     # Debugging configs.
     #
     TrainConfig(
@@ -1099,12 +1196,42 @@ if len({config.name for config in _CONFIGS}) != len(_CONFIGS):
 _CONFIGS_DICT = {config.name: config for config in _CONFIGS}
 
 
+def _workbench_config():
+    root = pathlib.Path(os.environ["OPENPI_SPECIALIST_DATASET"]).resolve()
+    info = json.loads((root / "meta/info.json").read_text())
+    if "export_settings" not in info or "action.chunk" not in info["features"]:
+        raise ValueError(f"Expected a workbench window export: {root}")
+    steps = info.get("history_steps", 2)
+    keys = specialist_policy.model_image_keys(steps)
+    width = info["features"].get("observation.state", {}).get("shape", [0])[0]
+    # pi05 writes the flattened history into its text prompt. Reserve up to
+    # three digits and a separator per value so longer histories keep t.
+    token_limit = _SPECIALIST_LORA_MODEL.max_token_len
+    if width and steps > 2:
+        token_limit = max(token_limit, 4 * steps * width + len(info["prompt"].encode()) + 32)
+    return dataclasses.replace(
+        _SPECIALIST_TRAIN_CONFIG, name="pi05_specialist_workbench_lora",
+        model=dataclasses.replace(_SPECIALIST_LORA_MODEL, action_horizon=info["prediction_steps"],
+                                  image_keys=keys, max_token_len=token_limit,
+                                  discrete_state_input="observation.state" in info["features"]),
+        data=SpecialistDataConfig(repo_id=info.get("repo_id", f"{root.parent.name}_{root.name}"),
+                                  data_dir=root, representation="workbench"),
+    )
+
+
+
 def cli() -> TrainConfig:
-    return tyro.extras.overridable_config_cli({k: (k, v) for k, v in _CONFIGS_DICT.items()})
+    configs = _CONFIGS_DICT.copy()
+    if os.environ.get("OPENPI_SPECIALIST_DATASET"):
+        extra = _workbench_config()
+        configs[extra.name] = extra
+    return tyro.extras.overridable_config_cli({k: (k, v) for k, v in configs.items()})
 
 
 def get_config(config_name: str) -> TrainConfig:
     """Get a config by name."""
+    if config_name == "pi05_specialist_workbench_lora":
+        return _workbench_config()
     if config_name not in _CONFIGS_DICT:
         closest = difflib.get_close_matches(config_name, _CONFIGS_DICT.keys(), n=1, cutoff=0.0)
         closest_str = f" Did you mean '{closest[0]}'? " if closest else ""

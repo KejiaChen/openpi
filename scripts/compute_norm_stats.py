@@ -13,6 +13,7 @@ import openpi.models.model as _model
 import openpi.shared.normalize as normalize
 import openpi.training.config as _config
 import openpi.training.data_loader as _data_loader
+from openpi.training.specialist_dataset import SpecialistWindowDataset
 import openpi.transforms as transforms
 
 
@@ -89,6 +90,22 @@ def create_rlds_dataloader(
 def main(config_name: str, max_frames: int | None = None):
     config = _config.get_config(config_name)
     data_config = config.data.create(config.assets_dirs, config.model)
+
+    if data_config.specialist_representation == "joint_absolute" and max_frames is None:
+        dataset = SpecialistWindowDataset(data_config.specialist_data_dir, split="train",
+                                          representation="joint_absolute", action_horizon=config.model.action_horizon)
+        windows = list(dataset.numeric_windows())
+        arrays = {"state": np.concatenate([s.reshape(len(s), 16) for s, _ in windows]),
+                  "actions": np.concatenate([a.reshape(-1, 8) for _, a in windows])}
+        stats = {}
+        for key, values in arrays.items():
+            values = values.astype(np.float64)
+            stats[key] = normalize.NormStats(mean=values.mean(0), std=values.std(0),
+                                             q01=np.quantile(values, .01, axis=0), q99=np.quantile(values, .99, axis=0))
+        output_path = config.assets_dirs / data_config.repo_id
+        normalize.save(output_path, stats)
+        print(f"Wrote exact train-only joint statistics for {len(dataset)} windows to {output_path}")
+        return
 
     if data_config.rlds_data_dir is not None:
         data_loader, num_batches = create_rlds_dataloader(

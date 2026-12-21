@@ -2,6 +2,7 @@ import dataclasses
 import functools
 import logging
 import platform
+from collections.abc import Callable
 from typing import Any
 
 import etils.epath as epath
@@ -191,7 +192,19 @@ def train_step(
     return new_state, info
 
 
-def main(config: _config.TrainConfig):
+def main(
+    config: _config.TrainConfig,
+    *,
+    checkpoint_steps: tuple[int, ...] = (),
+    on_checkpoint: Callable[[int, training_utils.TrainState], None] | None = None,
+):
+    """If supplied, checkpoint_steps counts completed updates, including the last one."""
+    if checkpoint_steps and (
+        tuple(sorted(set(checkpoint_steps))) != checkpoint_steps
+        or checkpoint_steps[0] <= 0
+        or checkpoint_steps[-1] != config.num_train_steps
+    ):
+        raise ValueError("Checkpoint steps must increase from a positive step to num_train_steps.")
     init_logging()
     logging.info(f"Running on: {platform.node()}")
 
@@ -260,17 +273,25 @@ def main(config: _config.TrainConfig):
         with sharding.set_mesh(mesh):
             train_state, info = ptrain_step(train_rng, train_state, batch)
         infos.append(info)
-        if step % config.log_interval == 0:
+        log_step = step + 1 if checkpoint_steps else step
+        if log_step % config.log_interval == 0 or (checkpoint_steps and log_step in checkpoint_steps):
             stacked_infos = common_utils.stack_forest(infos)
             reduced_info = jax.device_get(jax.tree.map(jnp.mean, stacked_infos))
             info_str = ", ".join(f"{k}={v:.4f}" for k, v in reduced_info.items())
-            pbar.write(f"Step {step}: {info_str}")
-            wandb.log(reduced_info, step=step)
+            pbar.write(f"Step {log_step}: {info_str}")
+            wandb.log(reduced_info, step=log_step)
             infos = []
         batch = next(data_iter)
 
-        if (step % config.save_interval == 0 and step > start_step) or step == config.num_train_steps - 1:
-            _checkpoints.save_state(checkpoint_manager, train_state, data_loader, step)
+        save = (
+            step + 1 in checkpoint_steps
+            if checkpoint_steps
+            else (step % config.save_interval == 0 and step > start_step) or step == config.num_train_steps - 1
+        )
+        if save:
+            _checkpoints.save_state(checkpoint_manager, train_state, data_loader, log_step)
+            if on_checkpoint is not None:
+                on_checkpoint(step + 1, train_state)
 
     logging.info("Waiting for checkpoint manager to finish")
     checkpoint_manager.wait_until_finished()

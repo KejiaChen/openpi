@@ -65,7 +65,12 @@ class Policy(BasePolicy):
             self._rng = rng or jax.random.key(0)
 
     @override
-    def infer(self, obs: dict, *, noise: np.ndarray | None = None) -> dict:  # type: ignore[misc]
+    def infer(  # type: ignore[misc]
+        self, obs: dict, *, noise: np.ndarray | None = None, detailed_timing: bool = False
+    ) -> dict:
+        """Set detailed_timing to synchronize device work at the sampling boundaries."""
+        if detailed_timing:
+            input_start = time.monotonic()
         # Make a copy since transformations may modify the inputs in place.
         inputs = jax.tree.map(lambda x: x, obs)
         inputs = self._input_transform(inputs)
@@ -88,12 +93,22 @@ class Policy(BasePolicy):
             sample_kwargs["noise"] = noise
 
         observation = _model.Observation.from_dict(inputs)
+        if detailed_timing:
+            if not self._is_pytorch_model:
+                jax.block_until_ready((observation, sample_rng_or_pytorch_device, sample_kwargs))
+            elif torch.device(self._pytorch_device).type == "cuda":
+                torch.cuda.synchronize(self._pytorch_device)
         start_time = time.monotonic()
         outputs = {
             "state": inputs["state"],
             "actions": self._sample_actions(sample_rng_or_pytorch_device, observation, **sample_kwargs),
         }
-        model_time = time.monotonic() - start_time
+        if detailed_timing:
+            if not self._is_pytorch_model:
+                jax.block_until_ready(outputs["actions"])
+            elif outputs["actions"].is_cuda:
+                torch.cuda.synchronize(self._pytorch_device)
+        model_end = time.monotonic()
         if self._is_pytorch_model:
             outputs = jax.tree.map(lambda x: np.asarray(x[0, ...].detach().cpu()), outputs)
         else:
@@ -101,8 +116,13 @@ class Policy(BasePolicy):
 
         outputs = self._output_transform(outputs)
         outputs["policy_timing"] = {
-            "infer_ms": model_time * 1000,
+            "infer_ms": (model_end - start_time) * 1000,
         }
+        if detailed_timing:
+            outputs["policy_timing"].update(
+                preprocess_ms=(start_time - input_start) * 1000,
+                postprocess_ms=(time.monotonic() - model_end) * 1000,
+            )
         return outputs
 
     @property
